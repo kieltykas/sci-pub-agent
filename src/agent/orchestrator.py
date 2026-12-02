@@ -8,6 +8,7 @@ from typing import Any, Optional, Protocol
 from src.analytics.tools import AnalyticsTools
 from src.config import get_settings
 from src.llm.client import LLMClient
+from src.translate import into_question_language
 
 
 class SupportsSearch(Protocol):
@@ -192,6 +193,82 @@ def _extract_year(question: str) -> Optional[int]:
     return int(m.group(0)) if m else None
 
 
+def _trend_window(question: str, end_year: int = 2026) -> tuple[int, int]:
+    """Last 10 years, unless the question names another span."""
+    span = re.search(
+        r"\b((?:19|20)\d{2})\s*[-–—]\s*((?:19|20)\d{2})\b",
+        question,
+    )
+    if span:
+        start, stop = int(span.group(1)), int(span.group(2))
+        if start > stop:
+            start, stop = stop, start
+        return start, min(stop, end_year)
+    named = re.search(
+        r"ostatni(?:ch|e|a)?\s+(\d{1,2})\s+lat",
+        question,
+        flags=re.IGNORECASE,
+    )
+    if named:
+        years = max(2, min(int(named.group(1)), 40))
+        return end_year - years + 1, end_year
+    since = re.search(r"\bod\s+((?:19|20)\d{2})\b", question, flags=re.IGNORECASE)
+    if since:
+        return int(since.group(1)), end_year
+    return end_year - 9, end_year
+
+
+def _count_course(year_from: int, year_to: int, counted: dict[int, int]) -> str:
+    """Every year in the window, then the rises and falls. Numbers stay out of the model."""
+    years = list(range(year_from, year_to + 1))
+    if not years:
+        return ""
+    pairs = [(year, int(counted.get(year, 0))) for year in years]
+    listing = ", ".join(f"{year}: {count}" for year, count in pairs)
+    if len(pairs) == 1:
+        year, count = pairs[0]
+        return f"W {year} jest {count} prac."
+    sentence = _course_sentence(pairs)
+    return f"Liczba prac rok po roku: {listing}. {sentence}".strip()
+
+
+def _course_sentence(pairs: list[tuple[int, int]]) -> str:
+    if len(pairs) < 2:
+        return ""
+    runs: list[tuple[tuple[int, int], tuple[int, int], int]] = []
+    start = 0
+    direction = 0
+    for index in range(1, len(pairs)):
+        delta = pairs[index][1] - pairs[index - 1][1]
+        step = 1 if delta > 0 else (-1 if delta < 0 else 0)
+        if index == 1:
+            direction = step
+            continue
+        if step == 0 or step == direction or direction == 0:
+            if direction == 0:
+                direction = step
+            continue
+        runs.append((pairs[start], pairs[index - 1], direction))
+        start = index - 1
+        direction = step
+    runs.append((pairs[start], pairs[-1], direction))
+    bits = []
+    for (year_a, count_a), (year_b, count_b), way in runs:
+        if year_a == year_b:
+            continue
+        if way > 0:
+            verb = "rośnie"
+        elif way < 0:
+            verb = "spada"
+        else:
+            verb = "trzyma ten sam poziom"
+        bits.append(f"od {year_a} ({count_a}) do {year_b} ({count_b}) {verb}")
+    if not bits:
+        return ""
+    sentence = ", ".join(bits)
+    return sentence[0].upper() + sentence[1:] + "."
+
+
 def _extract_author_query(question: str) -> str:
     patterns = [
         r"wsp[oó][lł]autor(?:zy|ów)?(?:\s+dla)?\s+(.+)$",
@@ -357,7 +434,9 @@ def _fold(text: str) -> str:
 
 
 def _cites_source(answer: str, sources: list[dict]) -> bool:
-    """True when the answer actually names a retrieved title, not a remembered one."""
+    """True when the answer points at a retrieved paper, not a remembered one."""
+    if re.search(r"\[\d+\]", answer or ""):
+        return True
     folded = _fold(answer)
     for source in sources:
         title = _fold((source.get("metadata") or {}).get("title") or "")
@@ -367,6 +446,169 @@ def _cites_source(answer: str, sources: list[dict]) -> bool:
     return False
 
 
+def _answer_tokens(intent: str, sources: list[dict]) -> int:
+    """Short on purpose: the 3B model runs on CPU, and a long answer blocks the chat."""
+    if intent == "semantic":
+        return 80
+    return 180
+
+
+def _closed_sentence(answer: str) -> str:
+    """Drop a tail cut off by the token limit."""
+    text = (answer or "").strip()
+    if text.endswith((".", "!", "?")):
+        return text
+    end = max(text.rfind("."), text.rfind("!"), text.rfind("?"))
+    if end >= 40:
+        return text[: end + 1].strip()
+    return text
+
+
+def _abstract_reason(text: str) -> str:
+    cleaned = " ".join((text or "").split())
+    if not cleaned:
+        return "w zbiorze nie ma abstraktu tej pracy."
+    sentence = re.split(r"(?<=[.!?])\s+", cleaned, maxsplit=1)[0]
+    if len(sentence) > 280:
+        sentence = sentence[:277].rstrip() + "…"
+    return sentence
+
+
+def _reasons_by_index(text: str) -> dict[int, str]:
+    found: dict[int, str] = {}
+    for match in re.finditer(
+        r"\[(\d+)\]\s*(.+?)(?=\n+\s*\[\d+\]|\Z)",
+        text or "",
+        flags=re.S,
+    ):
+        sentence = " ".join(match.group(2).split())
+        sentence = re.split(r"(?<=[.!?])\s+", sentence, maxsplit=1)[0]
+        lowered = sentence.lower()
+        if not sentence or "<" in sentence or "jedno zdanie" in lowered:
+            continue
+        found[int(match.group(1))] = sentence
+    if found:
+        return found
+    for line in (text or "").splitlines():
+        match = re.match(r"\s*(\d+)[.)]\s+(.+)", line)
+        if not match:
+            continue
+        sentence = " ".join(match.group(2).split())
+        if sentence and "<" not in sentence:
+            found[int(match.group(1))] = sentence
+    if found:
+        return found
+    lines = []
+    for line in (text or "").splitlines():
+        sentence = " ".join(line.split())
+        if not sentence or "<" in sentence or "jedno zdanie" in sentence.lower():
+            continue
+        sentence = re.split(r"(?<=[.!?])\s+", sentence, maxsplit=1)[0]
+        lines.append(sentence)
+    return {index: sentence for index, sentence in enumerate(lines, start=1)}
+
+
+def _link_messages(
+    question: str,
+    sources: list[dict],
+    abstracts: dict[str, str],
+) -> list[dict[str, str]]:
+    snippets = []
+    for index, source in enumerate(sources, start=1):
+        meta = source.get("metadata") or {}
+        object_id = str(meta.get("object_id") or "")
+        abstract = abstracts.get(object_id) or source.get("text") or ""
+        snippet = _abstract_reason(abstract)
+        if len(snippet) > 160:
+            snippet = snippet[:157].rstrip() + "…"
+        snippets.append((index, snippet))
+    n = len(snippets)
+    template = "\n".join(
+        f"[{index}] <jedno zdanie: jak abstrakt {index} wiąże się z pytaniem>"
+        for index, _snippet in snippets
+    )
+    listed = "\n".join(f"Abstrakt {index}: {snippet}" for index, snippet in snippets)
+    return [
+        {
+            "role": "system",
+            "content": "Pisz po polsku. Trzymaj się podanego formatu i nie dodawaj innych linii.",
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Wypisz dokładnie {n} linii i nic więcej.\n"
+                f"{template}\n\n"
+                f"Pytanie: {question}\n\n"
+                f"{listed}\n\n"
+                "Nie dodawaj chorób ani faktów, których nie ma w abstrakcie. "
+                "Nie zaczynaj linii od słowa Abstrakt.\n"
+                "Odpowiedź:"
+            ),
+        },
+    ]
+
+
+def _reader_answer(
+    sources: list[dict],
+    authors: dict[str, list[str]] | None = None,
+    fields: dict[str, str] | None = None,
+    abstracts: dict[str, str] | None = None,
+    reasons: dict[int, str] | None = None,
+) -> str:
+    """One block per paper: why it matched, from the abstract, plus the facts a reader needs."""
+    from src.classify.fields import FIELD_LABELS
+
+    authors = authors or {}
+    fields = fields or {}
+    abstracts = abstracts or {}
+    if not sources:
+        return "Nie znalazłem publikacji pasujących do pytania."
+    blocks = []
+    for index, source in enumerate(sources, start=1):
+        meta = source.get("metadata") or {}
+        object_id = str(meta.get("object_id") or "")
+        title = meta.get("title") or "bez tytułu"
+        year = meta.get("year")
+        year_text = str(year) if year not in (None, "", -1) else "brak roku"
+        people = authors.get(object_id) or []
+        if not people:
+            people = [
+                part.strip()
+                for part in str(meta.get("author_names") or "").split("|")
+                if part.strip()
+            ]
+        if len(people) > 3:
+            author_text = ", ".join(people[:3]) + " i inni"
+        elif people:
+            author_text = ", ".join(people)
+        else:
+            author_text = "brak autorów w zbiorze"
+        field_name = fields.get(object_id) or ""
+        field_text = FIELD_LABELS.get(field_name, field_name) or "nieprzypisana"
+        abstract = abstracts.get(object_id) or source.get("text") or ""
+        abstract_line = " ".join((abstract or "").split())
+        if not abstract_line:
+            abstract_line = "W zbiorze nie ma abstraktu tej pracy."
+        abstract_line = (
+            abstract_line.replace("\\", "\\\\").replace("*", "\\*").replace("_", "\\_")
+        )
+        safe_title = (
+            title.replace("\\", "\\\\").replace("*", "\\*").replace("_", "\\_")
+        )
+        blocks.append(
+            "\n".join(
+                [
+                    f"[{index}] **{safe_title}**",
+                    f"Rok: {year_text}",
+                    f"Autorzy: {author_text}",
+                    f"Dziedzina: {field_text}",
+                    abstract_line,
+                ]
+            )
+        )
+    return "\n\n".join(blocks)
+
+
 def _grounded_titles(question: str, sources: list[dict]) -> str:
     books = bool(re.search(r"ksi[aą][zż]k|podr[eę]cznik|\bbook", question, re.I))
     lines = [
@@ -374,7 +616,7 @@ def _grounded_titles(question: str, sources: list[dict]) -> str:
         if books
         else "Najbliższe publikacje:"
     ]
-    for i, source in enumerate(sources[:5], start=1):
+    for i, source in enumerate(sources, start=1):
         meta = source.get("metadata") or {}
         lines.append(f"- [{i}] {meta.get('title')} ({meta.get('year')})")
     return "\n".join(lines)
@@ -492,23 +734,28 @@ class AgentOrchestrator:
                     tool_results["top_topics"].get("publications") or []
                 )[:8]
             else:
+                year_from, year_to = _trend_window(f"{question}\n{rewritten}")
                 tool_results["topic_trend"] = self.analytics.topic_trend(
-                    topic, year_from=None, year_to=None
+                    topic, year_from=year_from, year_to=year_to
                 )
                 trend = tool_results["topic_trend"]
+                trend["year_from"] = year_from
+                trend["year_to"] = year_to
                 chart = {
                     "type": "bar",
-                    "title": f"Liczebność: {topic}",
+                    "title": f"Lata {year_from}–{year_to}",
                     "data": [
-                        {"label": str(p["year"]), "count": p["count"]}
-                        for p in trend["series"]
+                        {"label": str(y), "count": 0}
+                        for y in range(year_from, year_to + 1)
                     ],
                     "total": trend.get("total"),
-                    "publications": trend.get("publications") or [],
                     "pattern": trend.get("pattern"),
                     "note": trend.get("note"),
                 }
-                sources = _sources_from_papers(trend.get("publications") or [])[:8]
+                counted = {point["year"]: point["count"] for point in trend.get("series") or []}
+                for row in chart["data"]:
+                    row["count"] = counted.get(int(row["label"]), 0)
+                sources = []
 
         elif intent == "direction_authors":
             name = _extract_direction_query(rewritten)
@@ -563,14 +810,22 @@ class AgentOrchestrator:
             sources = []
 
         else:
-            sources = self.retriever.search(rewritten, top_k=top_k, where=where)
+            sources = self.retriever.search(
+                rewritten, top_k=top_k, where=where, use_field=True
+            )
             tool_results["search_publications"] = {
                 "n": len(sources),
                 "ids": [s["metadata"].get("object_id") for s in sources],
                 "query": rewritten,
             }
 
-        if intent in {"trend", "author", "direction_authors", "coauthor"}:
+        if intent == "semantic":
+            answer = self._linked_reader_answer(question, sources, on_token=on_token)
+        elif intent == "trend" and "topic_trend" in tool_results:
+            answer = self._describe_trend(question, tool_results["topic_trend"])
+            if on_token:
+                on_token(answer)
+        elif intent in {"trend", "author", "direction_authors", "coauthor"}:
             answer = self._fallback_answer(intent, sources, tool_results, error="")
             if on_token:
                 on_token(answer)
@@ -580,7 +835,9 @@ class AgentOrchestrator:
             )
             parts: list[str] = []
             try:
-                for tok in self.llm.chat_stream(messages, max_tokens=160):
+                for tok in self.llm.chat_stream(
+                    messages, max_tokens=_answer_tokens(intent, sources)
+                ):
                     parts.append(tok)
                     on_token(tok)
                 answer = "".join(parts).strip()
@@ -593,6 +850,12 @@ class AgentOrchestrator:
             answer = self._synthesize(
                 question, rewritten, intent, sources, tool_results, history
             )
+        if (
+            intent == "semantic"
+            and answer
+            and "Autorzy:" not in answer
+        ):
+            answer = _closed_sentence(answer)
         if intent == "semantic" and sources and not _cites_source(answer, sources):
             answer = _grounded_titles(question, sources)
         return AgentResponse(
@@ -707,6 +970,138 @@ class AgentOrchestrator:
                 "- Która publikacja dotyczy neutrin?"
             )
 
+    def _linked_reader_answer(self, question: str, sources: list[dict], on_token=None) -> str:
+        ids = [
+            str((source.get("metadata") or {}).get("object_id") or "")
+            for source in sources
+        ]
+        ids = [item for item in ids if item]
+        store = getattr(self.analytics, "store", None) if self.analytics is not None else None
+        authors: dict[str, list[str]] = {}
+        fields: dict[str, str] = {}
+        abstracts: dict[str, str] = {}
+        if store is not None and ids:
+            authors = store.authors_for(ids)
+            abstracts = {
+                object_id: into_question_language(text, question)
+                for object_id, text in store.abstracts_for(ids, limit=None).items()
+            }
+            if store.has_fields():
+                fields = store.fields_for(ids)
+        answer = _reader_answer(sources, authors, fields, abstracts)
+        if on_token:
+            on_token(answer)
+        return answer
+
+    def _describe_trend(self, question: str, trend: dict) -> str:
+        year_from = int(trend.get("year_from") or 0)
+        year_to = int(trend.get("year_to") or 0)
+        if trend.get("note") and not trend.get("series"):
+            return f"Lata {year_from}–{year_to}. {trend['note']}"
+        counted = {point["year"]: point["count"] for point in trend.get("series") or []}
+        counts = _count_course(year_from, year_to, counted)
+        topic = trend.get("topic") or ""
+        shift = self.analytics.theme_shift(topic, year_from, year_to)
+        early = shift.get("early_papers") or []
+        late = shift.get("late_papers") or []
+        if not early:
+            early = self.analytics.papers_between(
+                topic, year_from, min(year_from + 2, year_to), 3, False
+            )
+        if not late:
+            late = self.analytics.papers_between(
+                topic, max(year_to - 2, year_from), year_to, 3, True
+            )
+        early_terms = ", ".join(shift.get("early_terms") or [])
+        rising_terms = ", ".join(shift.get("rising") or [])
+        parts = []
+        if early_terms:
+            parts.append(f"Na początku okna najczęstsze słowa kluczowe to: {early_terms}.")
+        if rising_terms:
+            parts.append(
+                f"Pod koniec wyraźnie częstsze niż na początku są: {rising_terms}."
+            )
+        terms = " ".join(parts)
+        seen: set[str] = set()
+        early_ids = {str(paper.get("object_id") or "") for paper in early}
+        samples = []
+        for paper in early + late:
+            oid = str(paper.get("object_id") or "")
+            if oid and oid in seen:
+                continue
+            if oid:
+                seen.add(oid)
+            samples.append(paper)
+        abstracts = {}
+        store = getattr(self.analytics, "store", None)
+        if store is not None and seen:
+            abstracts = store.abstracts_for(list(seen))
+
+        def _sample_line(paper: dict) -> str:
+            oid = str(paper.get("object_id") or "")
+            snippet = _abstract_reason(abstracts.get(oid) or "")
+            return f"- {paper.get('year')}: {paper.get('title')}. Abstrakt: {snippet}"
+
+        early_lines = [_sample_line(paper) for paper in samples if str(paper.get("object_id") or "") in early_ids]
+        late_lines = [_sample_line(paper) for paper in samples if str(paper.get("object_id") or "") not in early_ids]
+        label = trend.get("topic") or "dziedzina"
+        from src.analytics.tools import match_field
+        from src.classify.fields import FIELD_LABELS
+
+        field = match_field(label)
+        if field:
+            label = FIELD_LABELS.get(field, label)
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Pisz po polsku, dwa zdania, od razu od treści. "
+                    "Powiedz, jak tematyka z początku okna różni się od tematyki z końca. "
+                    "Używaj tylko podanych słów kluczowych i abstraktów. "
+                    "Nie podawaj liczby prac i nie wymyślaj tytułów."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Pytanie: {question}\n"
+                    f"Dziedzina: {label}. Lata {year_from}–{year_to}.\n"
+                    f"{terms}\n\n"
+                    "Początek okna:\n"
+                    + ("\n".join(early_lines) or "(brak)")
+                    + "\n\nKoniec okna:\n"
+                    + ("\n".join(late_lines) or "(brak)")
+                    + "\n\nZmiana tematyki:"
+                ),
+            },
+        ]
+        try:
+            text = self.llm.chat(messages, max_tokens=180, temperature=0)
+            chunks = [chunk.strip() for chunk in re.split(r"\n+", text) if chunk.strip()]
+            if chunks and re.search(r"\boto\b|zdania", chunks[0], re.I):
+                chunks = chunks[1:]
+            text = _closed_sentence(" ".join(chunks))
+        except Exception:
+            text = "Nie udało się opisać zmiany tematyki na podstawie abstraktów."
+        return f"Lata {year_from}–{year_to}, {label}.\n\n{counts}\n\n{terms}\n\n{text}".strip()
+
+    def _with_reader_facts(self, sources: list[dict]) -> str:
+        ids = [
+            str((source.get("metadata") or {}).get("object_id") or "")
+            for source in sources
+        ]
+        ids = [item for item in ids if item]
+        store = getattr(self.analytics, "store", None) if self.analytics is not None else None
+        authors: dict[str, list[str]] = {}
+        fields: dict[str, str] = {}
+        abstracts: dict[str, str] = {}
+        if store is not None and ids:
+            authors = store.authors_for(ids)
+            abstracts = store.abstracts_for(ids)
+            if store.has_fields():
+                fields = store.fields_for(ids)
+        return _reader_answer(sources, authors, fields, abstracts)
+
     def _synthesis_messages(
         self,
         question: str,
@@ -717,28 +1112,35 @@ class AgentOrchestrator:
         history: list[dict[str, str]],
     ) -> list[dict[str, str]]:
         context_blocks = []
-        for i, source in enumerate(sources[:10], start=1):
+        shown = sources if intent == "semantic" else sources[:8]
+        snippet_len = 80 if intent == "semantic" else 280
+        for i, source in enumerate(shown, start=1):
             meta = source.get("metadata") or {}
-            snippet = (source.get("text") or "").replace("\n", " ")[:160]
+            snippet = (source.get("text") or "").replace("\n", " ")[:snippet_len]
             block = f"[{i}] {meta.get('title')} ({meta.get('year')})"
-            if snippet and intent != "semantic":
+            if snippet:
                 block += f"\n{snippet}"
             context_blocks.append(block)
         context = "\n".join(context_blocks) if context_blocks else "(brak źródeł)"
         if intent == "semantic":
+            n = len(shown)
             return [
                 {
                     "role": "system",
                     "content": (
-                        "Wybierz z listy najwyżej 4 publikacje najbliższe pytaniu. "
-                        "Wypisz je jako: - [n] tytuł (rok). "
-                        "Potem jedno zdanie, czy są artykułami ze zbioru, czy książkami. "
-                        "Nie zadawaj pytań i nie dopisuj tytułów spoza listy."
+                        "Opisujesz publikacje z listy. Pisz po polsku pełnymi zdaniami. "
+                        "Nie mów o sobie. Nie zadawaj pytań."
                     ),
                 },
                 {
                     "role": "user",
-                    "content": f"Pytanie: {question}\n\n{context}",
+                    "content": (
+                        f"Napisz dwa krótkie zdania po polsku o tych {n} pracach. "
+                        f"Użyj numerów od [1] do [{n}]. "
+                        "Nie przepisuj tytułów i nie rób listy. "
+                        "Nie zadawaj pytań.\n\n"
+                        f"Pytanie: {question}\n\n{context}\n\nOdpowiedź:"
+                    ),
                 },
             ]
         tools_json = json.dumps(_slim_tools(tool_results), ensure_ascii=False)[:1800]
@@ -769,7 +1171,9 @@ class AgentOrchestrator:
             question, rewritten, intent, sources, tool_results, history
         )
         try:
-            return self.llm.chat(messages, max_tokens=160)
+            return self.llm.chat(
+                messages, max_tokens=_answer_tokens(intent, sources)
+            )
         except Exception as exc:
             return self._fallback_answer(intent, sources, tool_results, error=str(exc))
 
@@ -791,9 +1195,12 @@ class AgentOrchestrator:
             if not topics:
                 lines.append("Brak tematów w bazie.")
             else:
-                lines.append("Najczęstsze tematy:")
+                lines.append("Dziedziny:" if tool_results["top_topics"].get("kind") == "fields" else "Najczęstsze tematy:")
                 for t in topics:
                     lines.append(f"- {t['label']} (n={t['count']})")
+                unlabeled = tool_results["top_topics"].get("unlabeled")
+                if unlabeled:
+                    lines.append(f"Bez przypisanej dziedziny: {unlabeled}.")
         elif intent == "trend" and "topic_trend" in tool_results:
             tr = tool_results["topic_trend"]
             lines.append(f"Temat: {tr.get('topic')}, łącznie publikacji: {tr.get('total')}")

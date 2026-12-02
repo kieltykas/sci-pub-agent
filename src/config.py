@@ -18,12 +18,13 @@ class Settings(BaseSettings):
     chroma_path: Path = ROOT / "data" / "processed" / "chroma"
     models_dir: Path = ROOT / "models" / "topic_model"
     embedding_model: str = "BAAI/bge-m3"
+    reranker_model: str = "BAAI/bge-reranker-v2-m3"
 
     llm_base_url: str = "http://localhost:11434/v1"
     llm_api_key: str = "ollama"
     llm_model: str = "llama3.2:3b"
     llm_temperature: float = 0.2
-    llm_num_ctx: int = 2048
+    llm_num_ctx: int = 1024
     llm_keep_alive: str = "30m"
 
     retrieval_top_k: int = 10

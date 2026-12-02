@@ -17,14 +17,15 @@ from src.ingest.chunking import chunk_publication
 from src.ingest.load_jsonl import load_jsonl
 from src.ingest.store import MetadataStore
 from src.llm.client import LLMClient
-from src.retrieve.index import VectorIndex, VectorRetriever
+from src.retrieve.index import VectorIndex
+from src.retrieve.search import SearchRetriever
 
 
 @dataclass
 class Runtime:
     store: MetadataStore
     vector_index: VectorIndex
-    retriever: VectorRetriever
+    retriever: SearchRetriever
     analytics: AnalyticsTools
     agent: AgentOrchestrator
     chunks: list[dict]
@@ -128,7 +129,7 @@ def build_index(
 
 
 def chunks_from_database(store: MetadataStore) -> list[dict]:
-    """Lexical corpus kept for HybridRetriever. The answer path does not load it."""
+    """In-memory lexical corpus. Answer search uses the SQLite word index instead."""
     conn = store.connection()
     rows = conn.execute(
         "SELECT object_id, title, year, doi, abstract, keywords, topic_id, topic_label FROM publications"
@@ -177,8 +178,9 @@ def get_runtime() -> Runtime:
     if not settings.sqlite_path.exists():
         build_index()
     store = MetadataStore(settings.sqlite_path)
+    store.ensure_search_indexes()
     index = VectorIndex(settings.chroma_path)
-    retriever = VectorRetriever(index)
+    retriever = SearchRetriever(index, store)
     analytics = AnalyticsTools(store)
     agent = AgentOrchestrator(retriever, analytics, LLMClient())
     return Runtime(

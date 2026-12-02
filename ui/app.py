@@ -25,13 +25,9 @@ st.set_page_config(
 )
 
 WELCOME = (
-    "Witaj. Jestem **Sci-Pub Agent** — asystent RAG do analizy publikacji naukowych.\n\n"
+    "Witaj. Jestem **Sci-Pub Agent** — asystent do pytań o publikacje naukowe.\n\n"
     "Pytaj o tematy, trendy, współautorstwo i treść prac. Pamiętam kontekst rozmowy, "
-    "więc możesz dopytywać (np. *„a kto są autorzy tej pracy?”*).\n\n"
-    "Przykłady:\n"
-    "- *Jakie są najpopularniejsze tematy w zbiorze?*\n"
-    "- *Która publikacja dotyczy neutrin?*\n"
-    "- *Profil autora Paweł Kulesza*"
+    "więc możesz dopytywać."
 )
 
 
@@ -84,11 +80,28 @@ html, body, [data-testid="stAppViewContainer"] {
 
 [data-testid="stHeader"] {
   background: transparent !important;
+  pointer-events: none;
 }
-[data-testid="stToolbar"] { display: none !important; }
+[data-testid="stHeader"] button,
+[data-testid="stExpandSidebarButton"] {
+  pointer-events: auto !important;
+  display: inline-flex !important;
+  visibility: visible !important;
+}
+[data-testid="stMainMenuButton"],
+button[data-testid="stBaseButton-header"] {
+  display: none !important;
+}
+/* Streamlit remembers a collapsed bar and then hides the only button that opens it. */
+[data-testid="stSidebar"] {
+  transform: none !important;
+  min-width: 21rem !important;
+  width: 21rem !important;
+  visibility: visible !important;
+}
 
 .block-container {
-  padding-top: 1.4rem !important;
+  padding-top: 4.2rem !important;
   padding-bottom: 6rem !important;
   max-width: 1280px !important;
   position: relative;
@@ -423,7 +436,209 @@ def _render_person_cards(people: list[dict]) -> None:
         st.divider()
 
 
+ANALYST_LOGIN = "bob"
+ANALYST_PASSWORD = "budowiczy"
+
+
+def _analyst_gate() -> None:
+    st.markdown("### Analityk danych")
+    if st.session_state.get("analyst"):
+        if st.button("Wyloguj"):
+            st.session_state.analyst = False
+            st.rerun()
+        render_analyst()
+        return
+    st.caption("Statystyki zbioru. Rozmowa zostaje na sąsiedniej zakładce.")
+    login = st.text_input("Login", key="analyst_login")
+    password = st.text_input("Hasło", type="password", key="analyst_password")
+    if st.button("Zaloguj"):
+        if login == ANALYST_LOGIN and password == ANALYST_PASSWORD:
+            st.session_state.analyst = True
+            st.rerun()
+        else:
+            st.error("Nieprawidłowy login albo hasło.")
+
+
+def _show_pairs(title: str, pairs: list[tuple[str, int]]) -> None:
+    st.markdown(f"**{title}**")
+    rows = [{"wyraz": word, "liczba": count} for word, count in pairs]
+    if rows:
+        st.dataframe(rows, hide_index=True, use_container_width=True)
+    else:
+        st.caption("Brak danych.")
+
+
+@st.cache_data(show_spinner="Czytam statystyki zbioru…")
+def _cached_overview(path: str, _mtime: float) -> dict:
+    from src.analytics.corpus_stats import compute_overview, load_report, save_report
+
+    database = Path(path)
+    saved = load_report(database, "overview")
+    if saved:
+        return saved
+    overview = compute_overview(database)
+    save_report(database, "overview", overview)
+    return overview
+
+
+def render_analyst() -> None:
+    from src.analytics.corpus_stats import compute_lexical, load_report, save_report
+    from src.config import get_settings
+
+    st.markdown(
+        """
+<div class="sp-brand">
+  <div class="sp-kicker">Analityk danych</div>
+  <div class="sp-brand-mark"><h1>Statystyki zbioru</h1></div>
+  <p>Opis zapisanych publikacji: kompletność pól, lata, autorzy i częstość słów.</p>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+    database = get_settings().sqlite_path
+    if not database.exists():
+        st.error(f"Brak bazy {database}")
+        return
+    try:
+        overview = _cached_overview(str(database), database.stat().st_mtime)
+    except Exception as exc:
+        st.error(f"Nie udało się odczytać bazy: {exc}")
+        return
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Publikacje", f"{overview['publications']:,}".replace(",", " "))
+    c2.metric("Autorzy", f"{overview['authors']:,}".replace(",", " "))
+    c3.metric("Powiązania autor–publikacja", f"{overview['authorships']:,}".replace(",", " "))
+    c4.metric("Z ORCID", f"{overview['authors_with_orcid']:,}".replace(",", " "))
+
+    st.markdown("### Kompletność")
+    st.dataframe(
+        [
+            {"cecha": "Brak tytułu", "liczba": overview["missing_title"]},
+            {"cecha": "Brak roku", "liczba": overview["missing_year"]},
+            {"cecha": "Brak DOI", "liczba": overview["missing_doi"]},
+            {"cecha": "Rok poza 1900–2026", "liczba": overview["year_outside_1900_2026"]},
+            {"cecha": "Publikacje bez autora", "liczba": overview["publications_without_authors"]},
+            {"cecha": "Imię i nazwisko z więcej niż jednym kluczem", "liczba": overview["names_with_several_keys"]},
+        ],
+        hide_index=True,
+        use_container_width=True,
+    )
+    st.caption(
+        f"Lata w bazie: {overview['min_year']}–{overview['max_year']}. "
+        "Puste abstrakty i długości tekstów pojawiają się razem z częstością słów."
+    )
+    st.caption(
+        "Klucz autora: "
+        f"ORCID {overview['author_key_orcid']}, "
+        f"uuid {overview['author_key_uuid']}, "
+        f"identyfikator rekordu {overview['author_key_oid']}, "
+        f"samo imię i nazwisko {overview['author_key_name']}."
+    )
+
+    years = [
+        row
+        for row in overview["years"]
+        if 1900 <= row["year"] <= 2026
+    ]
+    if years:
+        fig = px.line(
+            years,
+            x="year",
+            y="publications",
+            markers=False,
+            title="Liczba publikacji według roku",
+        )
+        st.plotly_chart(themed_fig(fig), use_container_width=True)
+        st.caption(
+            f"Wykres pomija {overview['year_outside_1900_2026']} rekordów z rokiem poza 1900–2026 "
+            f"(w bazie jest też {overview['min_year']} i {overview['max_year']})."
+        )
+
+    left, right = st.columns(2)
+    with left:
+        st.markdown("### Autorzy na publikację")
+        st.dataframe(overview["authors_per_publication"], hide_index=True, use_container_width=True)
+        many = overview.get("publications_with_many_authors") or 0
+        if many:
+            st.caption(
+                f"Powyżej 15 autorów jest {many} publikacji. "
+                f"Najwięcej autorów przy jednej pracy: {overview.get('max_authors_on_one_publication')}."
+            )
+    with right:
+        st.markdown("### Najwięcej publikacji")
+        st.dataframe(overview["top_authors"], hide_index=True, use_container_width=True)
+
+    st.markdown("### Dziedziny")
+    from src.classify.fields import FIELD_LABELS
+    from src.ingest.store import MetadataStore
+
+    field_store = MetadataStore(database)
+    if field_store.has_fields():
+        st.dataframe(
+            [
+                {
+                    "dziedzina": FIELD_LABELS.get(name, name),
+                    "publikacje": count,
+                }
+                for name, count in field_store.field_counts()
+            ],
+            hide_index=True,
+            use_container_width=True,
+        )
+        st.caption(
+            "Bez przypisanej dziedziny: "
+            f"{field_store.unlabeled_publications()}. "
+            "To prace poniżej progu, nie osobna kategoria."
+        )
+    else:
+        st.caption("Brak przypisanych dziedzin.")
+
+    st.markdown("### Słowa")
+    st.caption(
+        "Pełne przeliczenie tytułów, abstraktów i słów kluczowych czyta całą bazę. "
+        "Trwa kilka minut. Ten sam rachunek jest w notatniku notebooks/statystyki_zbioru.ipynb."
+    )
+    lexical = st.session_state.get("analyst_lexical")
+    if lexical is None:
+        lexical = load_report(database, "lexical")
+        if lexical:
+            st.session_state.analyst_lexical = lexical
+    if st.button("Policz częstość słów" if not lexical else "Przelicz słowa od nowa"):
+        st.session_state.analyst_count_words = True
+    if st.session_state.get("analyst_count_words"):
+        with st.spinner("Liczę słowa w całej bazie…"):
+            lexical = compute_lexical(database)
+            save_report(database, "lexical", lexical)
+        st.session_state.analyst_lexical = lexical
+        st.session_state.analyst_count_words = False
+    if lexical:
+        st.markdown("#### Słowa kluczowe jako całe frazy")
+        _show_pairs("Najczęstsze frazy", lexical["keyword_phrases"])
+        for field, label in (
+            ("title", "Tytuł"),
+            ("abstract", "Abstrakt"),
+            ("keywords", "Słowa kluczowe, pocięte na wyrazy"),
+        ):
+            block = lexical[field]
+            st.markdown(f"#### {label}")
+            empty = lexical["rows"] - block["nonempty"]
+            st.caption(
+                f"Niepuste pola: {block['nonempty']}. Puste: {empty}. "
+                f"Wyrazy: {block['tokens']}. Różne: {block['unique']}. "
+                f"Średnia długość: {block['mean_chars']} znaków, "
+                f"mediana: {block['median_chars']}."
+            )
+            col_raw, col_content = st.columns(2)
+            with col_raw:
+                _show_pairs("Najczęstsze wyrazy", block["top_raw"])
+            with col_content:
+                _show_pairs("Bez krótkich słów funkcyjnych", block["top_content"])
+
+
 def init_state() -> None:
+    if "analyst" not in st.session_state:
+        st.session_state.analyst = False
     if "chats" not in st.session_state:
         first = _make_chat("Rozmowa 1")
         st.session_state.chats = [first]
@@ -432,6 +647,13 @@ def init_state() -> None:
         st.session_state.show_new_chat = False
     elif "messages" not in st.session_state:
         _activate(st.session_state.active_chat_id)
+    for chat in st.session_state.get("chats") or []:
+        for message in chat.get("messages") or []:
+            if (
+                message.get("role") == "assistant"
+                and "Paweł Kulesza" in (message.get("content") or "")
+            ):
+                message["content"] = WELCOME
 
 
 inject_theme()
@@ -497,11 +719,6 @@ with st.sidebar:
             _activate(chat["id"])
             st.rerun()
     st.divider()
-    top_k = st.slider("Retrieval top-k", 1, 15, 10)
-    year_filter = st.number_input(
-        "Filtr roku (0 = brak)", min_value=0, max_value=2100, value=0
-    )
-    history_turns = st.slider("Głębokość historii", 4, 40, 20, step=2)
     if st.button("Status systemu", use_container_width=True):
         try:
             r = requests.get(f"{API_URL.rstrip('/')}/health", timeout=10)
@@ -509,6 +726,17 @@ with st.sidebar:
         except Exception as exc:
             st.error(str(exc))
     st.caption("Model: Ollama · Indeks: Chroma + SQLite")
+
+view = st.radio(
+    "Widok",
+    ["Rozmowa", "Analityk"],
+    horizontal=True,
+    label_visibility="collapsed",
+    key="main_view",
+)
+if view == "Analityk":
+    _analyst_gate()
+    st.stop()
 
 st.markdown(
     """
@@ -518,7 +746,7 @@ st.markdown(
     <div class="sp-logo"></div>
     <h1>Sci-Pub Agent</h1>
   </div>
-  <p>Konwersacyjna analiza trendów, tematów i zależności współautorstwa w literaturze naukowej.</p>
+  <p>Pytania o trendy, tematy i współautorstwo w literaturze naukowej.</p>
 </div>
 """,
     unsafe_allow_html=True,
@@ -530,26 +758,64 @@ if active:
     context = f" · kontekst: {source_chat['name']}" if source_chat else ""
     st.markdown(f"### {active['name']}{context}")
 
-col_chat, col_side = st.columns([1.7, 1], gap="large")
+_last_assistant = next(
+    (m for m in reversed(st.session_state.messages) if m["role"] == "assistant"),
+    None,
+)
+_tools = (_last_assistant or {}).get("tool_results") or {}
+_people = (_tools.get("author_profile") or {}).get("matches") or (
+    _tools.get("direction_authors") or {}
+).get("authors") or []
+if _people:
+    col_chat, col_side = st.columns([1.7, 1], gap="large")
+else:
+    col_chat = st.container()
+    col_side = None
 
-def _source_line(source: dict) -> str:
+def _render_chart(chart: Optional[dict]) -> None:
+    rows = (chart or {}).get("data") or []
+    if not rows or not isinstance(rows, list):
+        return
+    if not all(isinstance(row, dict) and "label" in row and "count" in row for row in rows):
+        return
+    fig = px.bar(rows, x="label", y="count", title=chart.get("title") or "Liczba prac")
+    fig.update_layout(
+        xaxis_title="",
+        yaxis_title="Liczba prac",
+        height=280,
+        showlegend=False,
+    )
+    st.plotly_chart(themed_fig(fig), use_container_width=True)
+
+
+def _keep_lines(text: str) -> str:
+    """Markdown otherwise folds a single newline into a space."""
+    kept = []
+    for line in (text or "").split("\n"):
+        kept.append(line.rstrip() + "  " if line.strip() else "")
+    return "\n".join(kept)
     meta = source.get("metadata") or {}
     title = meta.get("title") or source.get("id") or "—"
     year = meta.get("year")
-    doi = meta.get("doi") or ""
-    line = f"- {title}"
+    line = f"- [{index}] {title}"
     if year not in (None, "", -1):
         line += f" ({year})"
-    if doi:
-        line += f" · [DOI](https://doi.org/{doi})"
     return line
 
 
 with col_chat:
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
-            source_lines = [_source_line(s) for s in (msg.get("sources") or [])]
+            st.markdown(_keep_lines(msg["content"]))
+            _render_chart(msg.get("chart"))
+            content = msg.get("content") or ""
+            if "Autorzy:" in content:
+                source_lines = []
+            else:
+                source_lines = [
+                    _source_line(s, i)
+                    for i, s in enumerate(msg.get("sources") or [], start=1)
+                ]
             if source_lines:
                 st.markdown("**Źródła**\n\n" + "\n".join(source_lines))
 
@@ -569,12 +835,11 @@ with col_chat:
     if pending:
         question = st.session_state.messages[-1]["content"]
         parent_turns = _turns(source_chat["messages"], 12) if source_chat else []
-        current_turns = _turns(st.session_state.messages[:-1], history_turns)
+        current_turns = _turns(st.session_state.messages[:-1], 20)
         payload = {
             "question": question,
-            "top_k": top_k,
-            "year": year_filter or None,
-            "history": (parent_turns + current_turns)[-40:],
+            "top_k": 10,
+            "history": (parent_turns + current_turns)[-20:],
         }
         parts: list[str] = []
         done = None
@@ -596,7 +861,7 @@ with col_chat:
                         event = json.loads(raw)
                         if event.get("type") == "token":
                             parts.append(event.get("text") or "")
-                            placeholder.markdown("".join(parts))
+                            placeholder.markdown(_keep_lines("".join(parts)))
                         elif event.get("type") == "done":
                             done = event
                         elif event.get("type") == "error":
@@ -629,72 +894,9 @@ with col_chat:
         )
         st.rerun()
 
-with col_side:
-    last_assistant = next(
-        (
-            m
-            for m in reversed(st.session_state.messages)
-            if m["role"] == "assistant"
-        ),
-        None,
-    )
-    chart = (last_assistant or {}).get("chart")
-
-    st.markdown('<div class="sp-panel">', unsafe_allow_html=True)
-    st.markdown("### Analiza")
-    if not chart:
-        st.markdown(
-            '<div class="sp-empty">Wykres pojawi się przy pytaniach o trendy i tematy.</div>',
-            unsafe_allow_html=True,
-        )
-    else:
-        data = chart.get("data") or []
-        if chart.get("type") == "bar" and data:
-            fig = px.bar(
-                data,
-                x="label",
-                y="count",
-                title=chart.get("title") or "Top topics",
-            )
-            st.plotly_chart(themed_fig(fig), use_container_width=True)
-        elif chart.get("type") == "line" and data:
-            fig = px.line(
-                data,
-                x="year",
-                y="count",
-                markers=True,
-                title=chart.get("title") or "Trend",
-            )
-            st.plotly_chart(themed_fig(fig), use_container_width=True)
-        else:
-            st.json(chart)
-        if chart.get("total") is not None:
-            st.caption(f"Policzono z {chart['total']} publikacji.")
-        if chart.get("pattern") == "wzrost":
-            st.caption("Wzorzec rozwoju: liczba prac rośnie.")
-        elif chart.get("pattern") == "spadek":
-            st.caption("Wzorzec rozwoju: liczba prac maleje.")
-        elif chart.get("pattern") == "podobny poziom":
-            st.caption("Wzorzec rozwoju: liczba prac pozostaje na podobnym poziomie.")
-        elif chart.get("note"):
-            st.caption(chart["note"])
-        listed = chart.get("publications") or []
-        if listed:
-            with st.expander("Lista publikacji"):
-                for paper in listed:
-                    doi = paper.get("doi") or ""
-                    doi_bit = f" · [{doi}](https://doi.org/{doi})" if doi else ""
-                    st.markdown(
-                        f"- {paper.get('title')} ({paper.get('year')}){doi_bit}"
-                    )
-    st.markdown("</div>", unsafe_allow_html=True)
-
-    tools = (last_assistant or {}).get("tool_results") or {}
-    profile = (tools.get("author_profile") or {}).get("matches") or []
-    direction_people = (tools.get("direction_authors") or {}).get("authors") or []
-    if profile or direction_people:
-        st.markdown("<div style='height:0.85rem'></div>", unsafe_allow_html=True)
+if col_side is not None:
+    with col_side:
         st.markdown('<div class="sp-panel">', unsafe_allow_html=True)
         st.markdown("### Osoby")
-        _render_person_cards(profile or direction_people)
+        _render_person_cards(_people)
         st.markdown("</div>", unsafe_allow_html=True)

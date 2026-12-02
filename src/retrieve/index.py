@@ -83,9 +83,21 @@ class VectorIndex:
         top_k: int = 5,
         where: Optional[dict[str, Any]] = None,
     ) -> list[dict]:
-        emb = embed_texts([query]).tolist()
+        return self.query_embedding(embed_texts([query])[0], top_k=top_k, where=where)
+
+    def query_embedding(
+        self,
+        embedding,
+        top_k: int = 5,
+        where: Optional[dict[str, Any]] = None,
+    ) -> list[dict]:
+        vector = embedding.tolist() if hasattr(embedding, "tolist") else list(embedding)
+        if vector and isinstance(vector[0], (list, tuple)):
+            vectors = vector
+        else:
+            vectors = [vector]
         kwargs: dict[str, Any] = {
-            "query_embeddings": emb,
+            "query_embeddings": vectors,
             "n_results": top_k,
             "include": ["documents", "metadatas", "distances"],
         }

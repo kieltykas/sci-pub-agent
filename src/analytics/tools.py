@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any, Optional
 
+from src.classify.fields import FIELD_LABELS, fold_text
 from src.ingest.store import MetadataStore
 
 # Years outside this range stay in the database and out of trend counts.
@@ -27,6 +29,91 @@ def describe_growth(series: list[dict[str, Any]]) -> Optional[str]:
     return "podobny poziom"
 
 
+_FIELD_STEMS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("medyczne", ("medycz", "zdrow")),
+    ("rolnicze", ("rolnic",)),
+    ("inzynieryjne", ("inzynier", "techniczn")),
+    ("scisle_przyrodnicze", ("scisl", "przyrod")),
+    ("humanistyczne", ("humanist",)),
+    ("spoleczne", ("spolecz",)),
+)
+
+
+# One repeated keyword series would otherwise look like the whole field changed.
+_SERIES_STEMS = ("trivedi", "biofield")
+_GENERIC_KEYWORDS = frozenset(
+    {
+        "patient",
+        "patients",
+        "human",
+        "female",
+        "male",
+        "adult",
+        "adults",
+        "child",
+        "children",
+        "study",
+        "studies",
+        "analysis",
+        "review",
+        "poland",
+        "polish",
+        "research",
+        "methods",
+        "results",
+        "health",
+        "disease",
+        "treatment",
+        "therapy",
+        "clinical",
+        "medicine",
+        "medical",
+        "effect",
+        "effects",
+        "women",
+        "men",
+        "risk",
+        "data",
+        "model",
+        "models",
+        "care",
+        "diagnosis",
+    }
+)
+
+
+def _distinct_terms(terms: list[str]) -> list[str]:
+    kept: list[str] = []
+    for term in terms:
+        folded = fold_text(term)
+        if not folded:
+            continue
+        if any(
+            folded in fold_text(other) or fold_text(other) in folded for other in kept
+        ):
+            continue
+        kept.append(term)
+    return kept
+
+
+def match_field(text: str) -> Optional[str]:
+    """A discipline name from the question, not an old keyword group."""
+    folded = fold_text(text)
+    if not folded:
+        return None
+    for key, label in FIELD_LABELS.items():
+        if folded == fold_text(key) or folded == fold_text(label):
+            return key
+    hits = [
+        key
+        for key, stems in _FIELD_STEMS
+        if any(stem in folded for stem in stems)
+    ]
+    if len(hits) == 1:
+        return hits[0]
+    return None
+
+
 class AnalyticsTools:
     def __init__(self, store: MetadataStore):
         self.store = store
@@ -38,11 +125,11 @@ class AnalyticsTools:
         year_to: Optional[int] = None,
     ) -> dict[str, Any]:
         conn = self.store.connection()
-        topic_ids = self._topic_ids(topic)
-        if not topic_ids:
+        scope = self._scope_clause(topic)
+        if scope is None:
             clause, id_params = "0", []
         else:
-            clause, id_params = self._topic_clause(topic_ids)
+            clause, id_params = scope
         sql = f"""
             SELECT year, COUNT(*) AS n
             FROM publications
@@ -63,10 +150,12 @@ class AnalyticsTools:
         total = sum(p["count"] for p in series)
         pattern = describe_growth(series)
         note = None
-        if not series:
+        if scope is None:
+            note = "Nie rozpoznaję takiej dziedziny. Trend liczę dla jednej z sześciu dziedzin."
+        elif not series:
             note = (
-                f"Brak lat z zakresu {TREND_YEAR_MIN}–{TREND_YEAR_MAX} "
-                "dla tego kierunku."
+                f"Brak prac z lat {year_from or TREND_YEAR_MIN}–"
+                f"{year_to or TREND_YEAR_MAX} dla tej dziedziny."
             )
         elif pattern is None:
             year = series[0]["year"]
@@ -88,6 +177,24 @@ class AnalyticsTools:
         }
 
     def top_topics(self, year: Optional[int] = None, n: int = 10) -> dict[str, Any]:
+        if self.store.has_fields():
+            counted = [
+                {
+                    "topic_id": name,
+                    "label": FIELD_LABELS.get(name, name),
+                    "count": count,
+                }
+                for name, count in self.store.field_counts(year)
+            ]
+            counted.sort(key=lambda item: item["count"], reverse=True)
+            return {
+                "year": year,
+                "kind": "fields",
+                "topics": counted[:n],
+                "total": sum(item["count"] for item in counted),
+                "unlabeled": self.store.unlabeled_publications(year),
+                "publications": [],
+            }
         conn = self.store.connection()
         stored = conn.execute("SELECT topic_id, label FROM topics").fetchall()
         if stored:
@@ -200,6 +307,13 @@ class AnalyticsTools:
             ).fetchall()
             topics = sorted(
                 {
+                    FIELD_LABELS.get(name, name)
+                    for name in self.store.fields_for(
+                        [p["object_id"] for p in pubs]
+                    ).values()
+                }
+            ) if self.store.has_fields() else sorted(
+                {
                     p["topic_label"]
                     for p in pubs
                     if p["topic_label"]
@@ -263,15 +377,15 @@ class AnalyticsTools:
     ) -> dict[str, Any]:
         """Authors whose papers were classified into this direction."""
         conn = self.store.connection()
-        topic_ids = self._topic_ids(direction)
-        if not topic_ids:
+        scope = self._scope_clause(direction)
+        if scope is None:
             return {
                 "query": direction,
                 "authors": [],
                 "total_authors": 0,
-                "note": "Nie znaleziono takiego kierunku w zbiorze.",
+                "note": "Nie znaleziono takiej dziedziny w zbiorze.",
             }
-        clause, id_params = self._topic_clause(topic_ids)
+        clause, id_params = scope
         total_row = conn.execute(
             f"SELECT COUNT(*) AS n FROM publications WHERE {clause}",
             id_params,
@@ -326,9 +440,7 @@ class AnalyticsTools:
                     "name": f"{row['name']} {row['last_name']}".strip(),
                     "orcid_id": row["orcid_id"],
                     "n_publications": int(row["n"]),
-                    "topics": sorted(
-                        {p["topic_label"] for p in papers if p["topic_label"]}
-                    ),
+                    "topics": self._paper_fields(papers),
                     "publications": [dict(p) for p in papers],
                 }
             )
@@ -338,6 +450,29 @@ class AnalyticsTools:
             "total_authors": int(total_authors["n"]),
             "note": None,
         }
+
+    def _scope_clause(self, query: str) -> tuple[str, list[Any]] | None:
+        """Field filter when disciplines are loaded. Old group ids only in a database without them."""
+        if self.store.has_fields():
+            field = match_field(query)
+            if not field:
+                return None
+            return (
+                "object_id IN (SELECT object_id FROM publication_fields WHERE field = ?)",
+                [field],
+            )
+        topic_ids = self._topic_ids(query)
+        if not topic_ids:
+            return None
+        return self._topic_clause(topic_ids)
+
+    def _paper_fields(self, papers: list) -> list[str]:
+        if self.store.has_fields():
+            found = self.store.fields_for([p["object_id"] for p in papers])
+            return sorted(
+                {FIELD_LABELS.get(name, name) for name in found.values()}
+            )
+        return sorted({p["topic_label"] for p in papers if p["topic_label"]})
 
     def _topic_ids(self, direction: str) -> list[int]:
         """Match a direction name to topic ids. Six stored labels, not a text scan."""
@@ -373,10 +508,10 @@ class AnalyticsTools:
         trend_only: bool,
         limit: int,
     ) -> list[dict[str, Any]]:
-        topic_ids = self._topic_ids(topic)
-        if not topic_ids:
+        scope = self._scope_clause(topic)
+        if scope is None:
             return []
-        clause, params = self._topic_clause(topic_ids)
+        clause, params = scope
         sql = f"""
             SELECT object_id, title, year, topic_label, doi
             FROM publications
@@ -393,6 +528,150 @@ class AnalyticsTools:
         sql += " LIMIT ?"
         params.append(limit)
         rows = self.store.connection().execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def theme_shift(
+        self, topic: str, year_from: int, year_to: int
+    ) -> dict[str, Any]:
+        """Keywords that got rarer or more common inside the window, plus a few matching papers."""
+        early_to = min(year_from + 2, year_to)
+        late_from = max(year_to - 2, year_from)
+        early_counts, early_names, early_n = self._keyword_counts(topic, year_from, early_to)
+        late_counts, late_names, late_n = self._keyword_counts(topic, late_from, year_to)
+        early_terms: list[str] = []
+        rising: list[str] = []
+        if early_n >= 20 and late_n >= 20:
+            floor = max(8, int(0.004 * max(early_n, late_n)))
+            scored: list[tuple[float, str]] = []
+            for key in set(early_counts) | set(late_counts):
+                if max(early_counts[key], late_counts[key]) < floor:
+                    continue
+                delta = late_counts[key] / late_n - early_counts[key] / early_n
+                scored.append((delta, key))
+            scored.sort()
+            for delta, key in reversed(scored):
+                if delta <= 0.002:
+                    break
+                rising.append(late_names.get(key, key))
+                if len(rising) == 8:
+                    break
+            rising = _distinct_terms(rising)[:5]
+            early_terms = _distinct_terms(
+                [early_names.get(key, key) for key, _count in early_counts.most_common(12)]
+            )[:5]
+        return {
+            "early_terms": early_terms,
+            "rising": rising,
+            "early_papers": self._papers_for_terms(
+                topic, year_from, early_to, early_terms[:3], 3
+            ),
+            "late_papers": self._papers_for_terms(
+                topic, late_from, year_to, rising[:3], 3
+            ),
+        }
+
+    def _keyword_counts(
+        self, topic: str, year_from: int, year_to: int
+    ) -> tuple[Counter[str], dict[str, str], int]:
+        scope = self._scope_clause(topic)
+        counts: Counter[str] = Counter()
+        names: dict[str, str] = {}
+        if scope is None:
+            return counts, names, 0
+        clause, params = scope
+        rows = self.store.connection().execute(
+            f"""
+            SELECT keywords FROM publications
+            WHERE {clause}
+              AND year >= ? AND year <= ?
+              AND keywords IS NOT NULL AND keywords != ''
+            """,
+            [*params, year_from, year_to],
+        )
+        papers = 0
+        for row in rows:
+            raw = row["keywords"] or ""
+            parts = [part.strip() for part in raw.split("|") if part.strip()]
+            folded = [fold_text(part) for part in parts]
+            if any(stem in key for key in folded for stem in _SERIES_STEMS):
+                continue
+            papers += 1
+            seen: set[str] = set()
+            for part, key in zip(parts, folded):
+                if len(key) < 4 or key in _GENERIC_KEYWORDS or key in seen:
+                    continue
+                if any(stem in key for stem in _SERIES_STEMS):
+                    continue
+                seen.add(key)
+                counts[key] += 1
+                names.setdefault(key, part)
+        return counts, names, papers
+
+    def _papers_for_terms(
+        self,
+        topic: str,
+        year_from: int,
+        year_to: int,
+        terms: list[str],
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        scope = self._scope_clause(topic)
+        if scope is None or not terms:
+            return []
+        clause, params = scope
+        found: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        conn = self.store.connection()
+        for term in terms:
+            if len(found) >= limit:
+                break
+            row = conn.execute(
+                f"""
+                SELECT object_id, title, year, topic_label, doi
+                FROM publications
+                WHERE {clause}
+                  AND year >= ? AND year <= ?
+                  AND instr(lower(keywords), lower(?)) > 0
+                LIMIT 1
+                """,
+                [*params, year_from, year_to, term],
+            ).fetchone()
+            if row is None:
+                continue
+            paper = dict(row)
+            oid = str(paper.get("object_id") or "")
+            if oid and oid in seen:
+                continue
+            if oid:
+                seen.add(oid)
+            found.append(paper)
+        return found
+
+    def papers_between(
+        self,
+        topic: str,
+        year_from: int,
+        year_to: int,
+        limit: int = 3,
+        newest_first: bool = False,
+    ) -> list[dict[str, Any]]:
+        """A few papers from one end of a trend window, not an arbitrary slice of the whole field."""
+        scope = self._scope_clause(topic)
+        if scope is None:
+            return []
+        clause, params = scope
+        order = "DESC" if newest_first else "ASC"
+        sql = f"""
+            SELECT object_id, title, year, topic_label, doi
+            FROM publications
+            WHERE {clause}
+              AND year >= ? AND year <= ?
+            ORDER BY year {order}, title
+            LIMIT ?
+        """
+        rows = self.store.connection().execute(
+            sql, [*params, year_from, year_to, limit]
+        ).fetchall()
         return [dict(r) for r in rows]
 
     def _counted_publications(self, year: Optional[int]) -> int:
